@@ -1,38 +1,55 @@
-// Download the official eXeLearning static editor release into ./editor.
-// Usage: node scripts/fetch-editor.mjs            (pinned release, checksum verified)
-//        node scripts/fetch-editor.mjs <dir|zip>  (local static build, e.g. for testing upstream PRs)
-import { createHash } from 'node:crypto';
-import { cpSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { unzipSync } from 'fflate';
+// Install the editor from a trusted local directory/ZIP or the reviewed source commit.
+// Switch back to a checksum-pinned static release once it ships the isolated preview and client.
+import { execFileSync } from 'node:child_process';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, sep } from 'node:path';
+import { readZip } from '../src/elpx.ts';
 
-const VERSION = 'v4.0.6';
-const SHA256 = 'ff40a4c51848fbf6faa3217c6b32df43d968e3773b14483089c8b733d188e869';
-const RELEASE_URL = `https://github.com/exelearning/exelearning/releases/download/${VERSION}/exelearning-static-${VERSION}.zip`;
-const out = new URL('../editor/', import.meta.url).pathname;
+const REVISION = 'd7d78d97f03a555b5cc7aa2d1bc00a68ec42b091';
+const out = join(import.meta.dirname, '..', 'editor');
 const source = process.argv[2];
 
-rmSync(out, { recursive: true, force: true });
-if (source && statSync(source).isDirectory()) {
-    cpSync(source, out, { recursive: true });
-} else {
-    let zip;
-    if (source) {
-        zip = readFileSync(source);
-    } else {
-        const res = await fetch(RELEASE_URL);
-        if (!res.ok) throw new Error(`Download failed: ${res.status} ${RELEASE_URL}`);
-        zip = new Uint8Array(await res.arrayBuffer());
-        const digest = createHash('sha256').update(zip).digest('hex');
-        if (digest !== SHA256) throw new Error(`Checksum mismatch for ${RELEASE_URL}: ${digest}`);
+function installDirectory(directory) {
+    const path = realpathSync(directory);
+    if (path === out || path.startsWith(out + sep) || out.startsWith(path + sep)) throw new Error('Editor source overlaps the install directory');
+    if (!statSync(join(directory, 'index.html')).isFile()) throw new Error('Expected editor index.html');
+    rmSync(out, { recursive: true, force: true });
+    cpSync(directory, out, { recursive: true });
+}
+
+if (!source) {
+    const cwd = mkdtempSync(join(tmpdir(), 'exelearning-'));
+    const run = (cmd, ...args) => execFileSync(cmd, args, { cwd, stdio: 'inherit' });
+    try {
+        run('git', 'init', '-q');
+        run('git', 'fetch', '--depth=1', 'https://github.com/ateeducacion/exelearning.git', REVISION);
+        run('git', '-c', 'core.autocrlf=false', 'checkout', '-q', '--detach', REVISION);
+        run('bun', 'install', '--frozen-lockfile');
+        run('bun', 'run', 'build:static');
+        installDirectory(join(cwd, 'dist/static'));
+    } finally {
+        rmSync(cwd, { recursive: true, force: true });
     }
-    // The release zip wraps everything in a top-level "static/" folder.
-    for (const [name, data] of Object.entries(unzipSync(zip))) {
-        const rel = name.replace(/^static\//, '');
-        if (!rel || name.endsWith('/') || rel.split('/').includes('..')) continue;
+} else if (statSync(source).isDirectory()) {
+    installDirectory(source);
+} else {
+    // Detect the root once. A flat build can have a real static/ assets directory.
+    const files = readZip(readFileSync(source));
+    const names = Object.keys(files);
+    let prefix = '';
+    if (!files['index.html']) {
+        const pages = names.filter(name => /^[^/]+\/index\.html$/.test(name));
+        if (pages.length !== 1) throw new Error('Expected index.html at the ZIP root or in one top-level folder');
+        prefix = `${dirname(pages[0])}/`;
+    }
+    rmSync(out, { recursive: true, force: true });
+    for (const name of names) {
+        if (!name.startsWith(prefix)) continue;
+        const rel = name.slice(prefix.length);
         mkdirSync(dirname(join(out, rel)), { recursive: true });
-        writeFileSync(join(out, rel), data);
+        writeFileSync(join(out, rel), files[name]);
     }
 }
 statSync(join(out, 'index.html'));
-console.log(`eXeLearning editor ${source ?? VERSION} installed in ${out}`);
+console.log(`eXeLearning editor ${source ?? REVISION} installed in ${out}`);

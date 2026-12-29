@@ -24,7 +24,7 @@ export function isSafePath(path: string): boolean {
 export const IMPORT_FILES = ['content.xml', 'screenshot.png'];
 export const IMPORT_DIRS = ['content/resources', 'custom', 'theme'];
 
-export function buildElpx(files: Files): Uint8Array {
+export function buildElpx(files: Files): Uint8Array<ArrayBuffer> {
     const entries: Record<string, Uint8Array> = {};
     for (const [path, bytes] of files) {
         if (!isSafePath(path)) throw new Error(`Unsafe path: ${path}`);
@@ -34,11 +34,11 @@ export function buildElpx(files: Files): Uint8Array {
     return zipSync(entries, { level: 0 });
 }
 
-/** Unzip untrusted .elpx bytes, rejecting traversal paths and oversized archives. */
-export function readElpx(zip: Uint8Array, limits = LIMITS): Files {
+/** Validate file names and sizes before inflating either kind of ZIP. */
+export function readZip(zip: Uint8Array, limits = LIMITS) {
     let entries = 0;
     let total = 0;
-    const unzipped = unzipSync(zip, {
+    return unzipSync(zip, {
         filter(file) {
             if (++entries > limits.maxEntries) throw new Error(`Package has more than ${limits.maxEntries} entries`);
             if (file.name.endsWith('/')) return false;
@@ -51,6 +51,10 @@ export function readElpx(zip: Uint8Array, limits = LIMITS): Files {
             return true;
         },
     });
+}
+
+export function readElpx(zip: Uint8Array, limits = LIMITS): Files {
+    const unzipped = readZip(zip, limits);
     if (!unzipped['content.xml']) throw new Error('The package has no content.xml');
     return new Map(Object.entries(unzipped));
 }
