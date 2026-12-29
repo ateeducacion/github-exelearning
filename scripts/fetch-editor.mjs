@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { readZip } from '../src/elpx.ts';
 
-const REVISION = 'd7d78d97f03a555b5cc7aa2d1bc00a68ec42b091';
+const REVISION = 'ea82a7de83c22df8a89534af181c92f39fac7eb7';
 const out = join(import.meta.dirname, '..', 'editor');
 const source = process.argv[2];
 
