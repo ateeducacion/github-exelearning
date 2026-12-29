@@ -9,8 +9,8 @@ eXeLearning (see `RESEARCH.md`, *Path to eXeLearning core*).
 ## Ground rules
 
 - **The editor is the official eXeLearning static build, unmodified.**
-  - `scripts/fetch-editor.mjs` downloads a pinned release (SHA-256 checked) into `editor/`.
-  - `scripts/build.mjs` only adds `editor/embed.html` (embedding config + `src/editor/adapter.ts`).
+  - `scripts/fetch-editor.mjs` builds the pinned editor commit into `editor/` with Git and Bun.
+  - `scripts/build.mjs` verifies the shared client SHA-256 and adds `editor/embed.html` with the embedding config and shortcut adapter.
   - Talk to it through the postMessage embedding protocol (eXeLearning
     `doc/development/embedding.md`). Do not patch editor files.
   - Workarounds for editor gaps go in the adapter, with a comment naming the eXeLearning
@@ -43,13 +43,13 @@ eXeLearning (see `RESEARCH.md`, *Path to eXeLearning core*).
 | Path | Role |
 |---|---|
 | `src/app/` | The page: `main.ts` (UI flow), `github.ts` (REST API), `auth.ts` (login popup, PKCE, installations), `editor.ts` (iframe + protocol), `i18n.ts` |
-| `src/editor/adapter.ts` | Runs inside the editor: dirty events, mark clean, Ctrl/Cmd+S |
+| `src/editor/adapter.ts` | Forward Ctrl/Cmd+S from the editor to the configured parent |
 | `src/elpx.ts`, `src/sync.ts` | Pure logic: ELPX packaging and the save plan (no DOM, unit-tested in Node) |
 | `worker/index.ts` | Cloudflare Worker |
 | `public/` | Static pages, CSS, `templates/exelearning-pages.yml` (Pages workflow offered to users) |
 | `scripts/` | `fetch-editor.mjs`, `build.mjs`, `register-github-app.html` (GitHub App manifest) |
 | `test/unit/` | `node --test` with TypeScript type stripping (import with `.ts` extensions; no parameter properties or enums) |
-| `test/e2e.mjs` | `wrangler dev` + Chromium + GitHub faked from `test/fixture` |
+| `test/e2e.mjs` | `wrangler dev` + Chromium, Firefox or WebKit + GitHub faked from `test/fixture` |
 
 ## Commands
 

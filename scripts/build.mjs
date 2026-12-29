@@ -1,18 +1,26 @@
 // Build dist/: the app, the official editor (editor/) and editor/embed.html (editor + embedding
 // config + adapter). APP_ORIGINS lists the app origins allowed to embed and drive the editor.
+import { createHash } from 'node:crypto';
 import { cpSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import * as esbuild from 'esbuild';
 
 const appOrigins = (process.env.APP_ORIGINS ?? 'https://github.exelearning.dev').split(',');
-// A fresh checkout (Cloudflare Workers Builds) has no editor/: fetch the pinned release.
+if (appOrigins.some((origin) => !/^https?:\/\//.test(origin) || new URL(origin).origin !== origin)) throw new Error('Expected exact APP_ORIGINS');
 if (!existsSync('editor/index.html')) await import('./fetch-editor.mjs');
+
+// This is the only editor module bundled on the app origin, where the GitHub token lives.
+const client = 'editor/app/embedding/EmbeddingClient.js';
+const digest = '6fa4a1f1f8ad0a3bfc4c21bc12e3311f0f899469516a7fd78f73f05be989dd7e';
+if (!existsSync(client) || createHash('sha256').update(readFileSync(client)).digest('hex') !== digest) {
+    throw new Error('Incompatible editor client. Run npm run fetch-editor to install the reviewed build.');
+}
 
 rmSync('dist', { recursive: true, force: true });
 cpSync('public', 'dist', { recursive: true });
 cpSync('editor', 'dist/editor', { recursive: true });
 
 const config = {
-    basePath: '/editor', // the editor files live under /editor/ on the editor origin (preview service worker included)
+    basePath: '/editor', // the static editor lives under /editor/ on its own origin
     parentOrigin: appOrigins[0],
     trustedOrigins: appOrigins,
     // The app owns opening and saving.
@@ -20,7 +28,7 @@ const config = {
 };
 const html = readFileSync('editor/index.html', 'utf8')
     // Must run before any editor script reads it.
-    .replace(/<head>/i, `<head>\n<script>window.__EXE_EMBEDDING_CONFIG__ = ${JSON.stringify(config)};</script>`)
+    .replace(/<head>/i, `<head><base href="/editor/">\n<script>window.__EXE_EMBEDDING_CONFIG__ = ${JSON.stringify(config)};</script>`)
     .replace(/<\/body>/i, '<script src="./embed-adapter.js"></script>\n</body>');
 if (!html.includes('__EXE_EMBEDDING_CONFIG__') || !html.includes('embed-adapter.js')) throw new Error('Unexpected editor/index.html');
 writeFileSync('dist/editor/embed.html', html);

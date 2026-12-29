@@ -1,9 +1,9 @@
 // github.exelearning.dev: open an eXeLearning project from a GitHub repository in the official
 // editor and save it back as a commit (or a pull request).
 import { buildElpx, dropScreenshotProperty, type Files, readElpx } from '../elpx.ts';
-import { planSave } from '../sync.ts';
+import { classify, planSave } from '../sync.ts';
 import { type AppConfig, appCanAccess, currentToken, hasUsableToken, install, isNotInstalledError, login, logout, openPopup } from './auth.ts';
-import { EditorFrame } from './editor.ts';
+import { openEditor } from './editor.ts';
 import {
     type Api, blobBytes, createApi, findProjects, GitHubError, gitBlobSha, listAccessibleRepos, loadProject, pagesWorkflow, type Project, parseTarget, type RepoSummary,
     readTitle, type Resource, saveProject, type Target,
@@ -14,7 +14,7 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getEleme
 
 let config: AppConfig;
 let project: Project | undefined;
-let editor: EditorFrame | undefined;
+let editor: Awaited<ReturnType<typeof openEditor>> | undefined;
 let dirty = false;
 let saving = false;
 
@@ -114,13 +114,23 @@ async function open(target: Target) {
     showRepoLink();
     document.title = `${repo} · eXeLearning`;
     setStatus(t('loadingEditor'), false, true);
-    editor = new EditorFrame($('editor'), config.editorOrigin);
-    editor.onDirty = () => setStatus(t('unsaved'), true);
-    editor.onSaveShortcut = () => $('save').click();
+    const saveButton = $<HTMLButtonElement>('save');
+    const downloadButton = $<HTMLButtonElement>('download');
     try {
-        await editor.open(buildElpx(project.files), `${repo}.elpx`);
+        editor = await openEditor($('editor'), config.editorOrigin, buildElpx(project.files).buffer, `${repo}.elpx`);
+        editor.onMessage(({ type, event }) => {
+            if (type === 'EXELEARNING_EVENT' && event === 'PROJECT_DIRTY') setStatus(t('unsaved'), true);
+            if (type === 'REQUEST_SAVE') saveButton.click();
+            if (type === 'EXELEARNING_READY' || type === 'DOCUMENT_LOAD_ERROR') {
+                editor?.destroy();
+                editor = undefined;
+                saveButton.disabled = downloadButton.disabled = true;
+                $<HTMLDialogElement>('save-dialog').close();
+                setStatus(t('editorReloaded'), false);
+            }
+        });
         setStatus('', false);
-        $<HTMLButtonElement>('save').disabled = false;
+        saveButton.disabled = downloadButton.disabled = false;
     } catch (error) {
         setStatus(errorText(error), false);
     }
@@ -200,27 +210,31 @@ async function save() {
     try {
         setStatus(t('saving'), dirty, true);
         savingModal(true);
-        const { bytes, requestId } = await editor.exportElpx();
-        const exported: Files = readElpx(bytes);
+        const snapshot = await editor.requestSave();
+        const confirm = async (label = '') => {
+            const clean = await snapshot.confirm().catch(() => false);
+            if (editor) setStatus(clean ? label : t('unsaved'), !clean);
+        };
+        const exported: Files = readElpx(new Uint8Array(snapshot.bytes));
         exported.set('content.xml', dropScreenshotProperty(exported.get('content.xml') as Uint8Array));
         const plan = planSave(exported, project.files, project.files);
         // Published files (index.html, html/, libs/…) whose bytes differ from the repository.
         const siteShas = new Map<string, string>();
-        for (const path of planSave(exported, project.files, project.files, true).write) {
-            if (plan.write.includes(path)) continue;
+        for (const path of plan.stale) {
+            if (classify(path) !== 'published') continue;
             const sha = await gitBlobSha(exported.get(path) as Uint8Array);
             if (sha !== project.shas.get(path)) siteShas.set(path, sha);
         }
         const site = [...siteShas.keys()];
         if (!plan.write.length && !plan.removed.length && !(site.length && project.shas.has('index.html'))) {
-            editor.markClean(requestId);
-            setStatus('', false);
+            await confirm();
             return toast(t('noChanges'));
         }
 
         const { owner, repo } = project.target;
         let token = await currentToken();
         let access = token ? await appCanAccess(createApi(token), owner, project.repoId).catch(() => false) : undefined;
+        if (!editor) return;
         setStatus(previous);
         savingModal(false);
         const options = await askSave([...plan.write, ...plan.removed.map((p) => `− ${p}`)], plan.removed, site, () => !hasUsableToken() || access === false);
@@ -253,17 +267,17 @@ async function save() {
         }
         popup?.close();
 
+        if (!editor) return;
         const result = await saveProject(api, project, plan, exported, options);
         for (const path of plan.write) project.files.set(path, exported.get(path) as Uint8Array);
         for (const path of plan.removed) project.files.delete(path); // asked once; kept files are no longer tracked
         if (options.writeSite) for (const [path, sha] of siteShas) project.shas.set(path, sha);
         Object.assign(project, { commitSha: result.commitSha, treeSha: result.treeSha, branch: result.branch, protectedBranch: false });
         showRepoLink();
-        editor.markClean(requestId);
-        setStatus(t('saved'), false);
+        await confirm(t('saved'));
         toast(result.kind === 'commit' ? t('committed', { branch: result.branch }) : t('pullRequest'), { href: result.url, label: t('view') });
     } catch (error) {
-        setStatus(t('unsaved'), true);
+        if (editor) setStatus(t('unsaved'), true);
         const status = error instanceof GitHubError ? error.status : 0;
         toast(status === 403 || status === 404 ? t('noAccess', { repo: repoName(project.target) }) : errorText(error));
     } finally {
@@ -436,10 +450,10 @@ async function showPagesDialog() {
 }
 
 async function download() {
-    if (!project || !editor) return;
-    const { bytes } = await editor.exportElpx();
+    if (!project || !editor || saving) return;
+    const { bytes } = await editor.requestExport('elpx');
     const link = Object.assign(document.createElement('a'), {
-        href: URL.createObjectURL(new Blob([bytes.slice().buffer], { type: 'application/zip' })),
+        href: URL.createObjectURL(new Blob([bytes], { type: 'application/zip' })),
         download: `${project.target.repo}.elpx`,
     });
     link.click();

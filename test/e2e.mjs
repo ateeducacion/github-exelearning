@@ -1,4 +1,4 @@
-// End-to-end: the real Worker (wrangler dev) and the real editor in Chromium, with GitHub faked
+// End-to-end: the real Worker (wrangler dev) and the real editor in Playwright, with GitHub faked
 // from test/fixture (a disposable clone of exelearning-style-book) as the repository teacher/libro.
 // Usage: npm run fetch-editor && npm run fixture && npm run test:e2e   (HEADED=1 to watch)
 import assert from 'node:assert/strict';
@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { chromium } from 'playwright';
+import { chromium, firefox, webkit } from 'playwright';
 
 const PORT = 8811;
 const APP = `http://localhost:${PORT}`;
@@ -27,6 +27,12 @@ const walk = (dir, prefix = '') => {
     }
 };
 walk(FIXTURE);
+// A project with a personal theme and a text iDevice script, served by the fake GitHub API.
+const greeting = '<strong>Bienvenido</strong>';
+files.set('content.xml', Buffer.from(files.get('content.xml').toString().replaceAll(greeting,
+    `${greeting}<script>document.documentElement.dataset.author='yes'</script>`)));
+files.set('theme/style.js', Buffer.from(`${files.get('theme/style.js')}\n;document.documentElement.dataset.themeScript='yes';`));
+
 // Real git blob SHAs, so unchanged published files are recognized.
 const sha = (path) => createHash('sha1').update(`blob ${files.get(path).length}\0`).update(files.get(path)).digest('hex');
 const writes = [];
@@ -87,15 +93,21 @@ for (let i = 0; ; i++) {
     await new Promise((r) => setTimeout(r, 1000));
 }
 
-const browser = await chromium.launch({ headless: process.env.HEADED !== '1' });
+const engine = process.env.BROWSER || 'chromium';
+const browser = await { chromium, firefox, webkit }[engine].launch({ headless: process.env.HEADED !== '1' });
 try {
-    const context = await browser.newContext({ viewport: { width: 1500, height: 950 }, locale: 'en-US' });
+    const context = await browser.newContext({ serviceWorkers: 'block', viewport: { width: 1500, height: 950 }, locale: 'en-US' });
     const csp = [];
+    const styles = new Set();
+    context.on('response', (response) => {
+        if (response.ok() && response.request().resourceType() === 'stylesheet') styles.add(response.url());
+    });
     context.on('console', (m) => /Content Security Policy/.test(m.text()) && csp.push(m.text()));
     await context.route(/^https:\/\/(api\.github\.com|raw\.githubusercontent\.com)\//, github);
     await context.route(/^https:\/\/github\.com\/login\/oauth\/authorize/, (route) => {
         const state = new URL(route.request().url()).searchParams.get('state');
-        return route.fulfill({ status: 302, headers: { Location: `${APP}/auth/callback.html?code=test-code&state=${state}` } });
+        // WebKit cannot fulfil a mocked redirect response.
+        return route.fulfill({ contentType: 'text/html', body: `<meta http-equiv="refresh" content="0;url=${APP}/auth/callback.html?code=test-code&amp;state=${encodeURIComponent(state)}">` });
     });
     let exchanged;
     await context.route(`${APP}/api/github/token`, (route) => {
@@ -122,26 +134,69 @@ try {
     await frame.locator('.modal.show button', { hasText: /^Yes$/ }).click();
     await frame.locator('#nav_list').getByText('Inicio', { exact: true }).first().click();
     const idevice = frame.locator('.idevice_node#SP00000003');
-    await editorFrame.waitForFunction(() => {
-        const text = document.querySelector('.idevice_node#SP00000003 strong');
-        return text && getComputedStyle(text).fontFamily.includes('Literata');
-    }, null, { timeout: 30_000 });
+    await idevice.locator('strong', { hasText: 'Bienvenido' }).waitFor();
+    assert.equal(await idevice.locator('strong').first().evaluate((el) => getComputedStyle(el).fontFamily.includes('Literata')), false);
     await editorFrame.waitForFunction(() => [...document.querySelectorAll('#node-content img')].every((img) => img.complete && img.naturalWidth > 0));
     await page.screenshot({ path: `${shots}1-opened.png` });
-    step('the custom Book style from theme/ and the images from content/resources/ load');
+    step('the editor loads project images and keeps the custom Book style out of the editing document');
 
-    await idevice.locator('button', { hasText: 'Edit' }).first().click();
-    await frame.frameLocator('#textTextarea_ifr').locator('body p').nth(1).click();
-    await page.keyboard.press('Home');
-    await page.keyboard.type(`${MARKER} `);
-    await idevice.locator('button', { hasText: 'Save' }).first().click();
-    await idevice.getByText(MARKER).waitFor();
-    await page.locator('#status.dirty').waitFor();
+    await frame.locator('#head-bottom-preview').click();
+    async function checkPreview(iframe) {
+        const course = iframe.contentFrame();
+        await course.locator('html[data-author="yes"][data-theme-script="yes"]').waitFor({ state: 'attached' });
+        await course.locator('.book-ribbon').waitFor();
+        const text = course.locator('strong', { hasText: 'Bienvenido' }).first();
+        assert.match(await text.evaluate((el) => getComputedStyle(el).fontFamily), /Literata/);
+        const sandbox = (await iframe.getAttribute('sandbox')).split(/\s+/);
+        assert.ok(sandbox.includes('allow-scripts') && !sandbox.includes('allow-same-origin'));
+        assert.equal(await course.locator('body').evaluate(() => window.origin), 'null');
+    }
+    await checkPreview(frame.locator('#preview-iframe'));
+    const opened = context.waitForEvent('page');
+    await frame.locator('#preview-extract-button').click();
+    const tab = await opened;
+    const detached = tab.locator('iframe[sandbox]');
+    await checkPreview(detached);
+    const book = detached.contentFrame();
+    await book.locator('.book-ribbon').click();
+    const chapter = book.locator('#siteNav a[href]').nth(1);
+    const title = await chapter.innerText();
+    await chapter.click();
+    await book.locator('#siteNav a.active', { hasText: title }).waitFor({ state: 'attached' });
+    assert.equal(await book.locator('body').evaluate(() => window.origin), 'null');
+    assert.equal(await tab.evaluate(() => window.opener === null), true);
+    await tab.close();
+    step('theme and author scripts run in an opaque preview in both windows without a service worker');
+
+    if (await frame.locator('#previewsidenavclose').isVisible()) await frame.locator('#previewsidenavclose').click();
+
+    async function editText(text) {
+        await idevice.locator('button', { hasText: 'Edit' }).first().click();
+        await frame.frameLocator('#textTextarea_ifr').locator('body p').nth(1).click();
+        assert.ok(styles.has(`${EDITOR}/editor/app/editor/tinymce_5_extra.css`), 'the embedded text editor loads its built-in styles under /editor/');
+        await page.keyboard.press('Home');
+        await page.keyboard.type(`${text} `);
+        await idevice.locator('button', { hasText: 'Save' }).first().click();
+        await idevice.getByText(text).waitFor();
+        await page.locator('#status.dirty').waitFor();
+    }
+    await editText(MARKER);
     step(`editing marks the project as modified: "${await page.locator('#status').innerText()}"`);
 
     // Ctrl/Cmd+S inside the editor opens the save dialog.
     await idevice.click({ position: { x: 5, y: 5 } });
     await page.keyboard.press(process.platform === 'darwin' ? 'Meta+S' : 'Control+S');
+    await page.locator('#save-dialog[open]').waitFor();
+    await page.locator('#cancel-save').click();
+    assert.equal(writes.length, 0);
+    await page.locator('.menu summary').click();
+    const download = page.waitForEvent('download');
+    await page.locator('#download').click();
+    assert.equal((await download).suggestedFilename(), 'libro.elpx');
+    assert.ok(await page.locator('#status.dirty').isVisible());
+    assert.equal(writes.length, 0);
+    step('cancelling and downloading leave the project dirty without writing to GitHub');
+    await page.locator('#save').click();
     await page.locator('#save-dialog[open]').waitFor();
     // The fixture commits its exported website, so saving it too is offered and checked.
     assert.ok(await page.locator('#write-site').isChecked());
@@ -177,7 +232,8 @@ try {
     assert.deepEqual(paths, listed);
     assert.equal(tree.body.base_tree, 't1');
     assert.equal(writes.filter((w) => w.path.endsWith('/git/blobs')).length, paths.length);
-    const blobs = writes.filter((w) => w.path.endsWith('/git/blobs')).map((w) => Buffer.from(w.body.content, 'base64').toString());
+    const uploadedFiles = () => writes.filter((w) => w.path.endsWith('/git/blobs')).map((w) => Buffer.from(w.body.content, 'base64').toString());
+    const blobs = uploadedFiles();
     assert.ok(blobs.some((b) => b.includes(MARKER) && b.includes('<html')), 'the website contains the edit');
     const content = blobs.find((b) => b.includes('<ode'));
     assert.ok(content.includes(MARKER), 'the commit contains the edit');
@@ -195,11 +251,8 @@ try {
     step('saving again without changes writes nothing');
 
     // A second change, proposed as a pull request.
-    await idevice.locator('button', { hasText: 'Edit' }).first().click();
-    await frame.frameLocator('#textTextarea_ifr').locator('body p').nth(1).click();
-    await page.keyboard.type('PR ');
-    await idevice.locator('button', { hasText: 'Save' }).first().click();
-    await page.locator('#status.dirty').waitFor();
+    const proposal = 'Edit for review';
+    await editText(proposal);
     writes.length = 0;
     await page.locator('#save').click();
     await page.locator('#save-dialog[open]').waitFor();
@@ -208,6 +261,7 @@ try {
     await page.screenshot({ path: `${shots}4-save-as-pr.png` });
     await page.locator('#confirm-save').click();
     await page.locator('#toast', { hasText: 'Pull request opened' }).waitFor({ timeout: 60_000 });
+    assert.ok(uploadedFiles().some((b) => b.includes('<ode') && b.includes(proposal)), 'the PR includes the second edit in content.xml');
     const ref = writes.find((w) => w.path.endsWith('/git/refs'));
     assert.match(ref.body.ref, /^refs\/heads\/exelearning\/edit-\d{14}$/);
     assert.deepEqual(writes.find((w) => w.path.endsWith('/git/commits')).body.parents, ['c2']);
@@ -273,6 +327,24 @@ try {
     await page.waitForURL(/\?repo=teacher%2Flibro/);
     await page.locator('#save:not([disabled])').waitFor({ timeout: 120_000 });
     step('"Open from GitHub" accepts a repository URL (signed in: files come from the authenticated API)');
+
+    await frame.locator('body').evaluate(() => location.reload());
+    await page.locator('#save:disabled').waitFor();
+    assert.ok(await page.locator('#download').isDisabled());
+    assert.match(await page.locator('#status').innerText(), /Reload/);
+    step('a restarted editor cannot replace the project with a blank file');
+
+    // A previous editor can support saving without providing an isolated preview.
+    await page.route(`${EDITOR}/editor/embed**`, (route) => route.fulfill({
+        contentType: 'text/html',
+        body: `<script>parent.postMessage({type:'EXELEARNING_READY', capabilities:['OPEN_FILE','REQUEST_SAVE','CONFIRM_SAVE','REQUEST_EXPORT']}, '${APP}')</script>`,
+    }));
+    await page.reload();
+    await page.locator('#status', { hasText: 'isolated previews' }).waitFor();
+    assert.equal(await page.locator('#editor iframe').count(), 0);
+    assert.ok(await page.locator('#save').isDisabled());
+    assert.ok(await page.locator('#download').isDisabled());
+    step('an incompatible editor is removed before the project opens');
 
     console.log(`\nE2E passed (${csp.length} CSP violations)`);
     for (const message of new Set(csp)) console.log(`  CSP: ${message.slice(0, 220)}`);

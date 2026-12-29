@@ -67,15 +67,17 @@ use *⋯ → Download .elpx*.
 ```
 github.exelearning.dev            app: open/save, GitHub login, holds the token
   └─ iframe github-editor.exelearning.dev/editor/embed.html
-       official eXeLearning static editor (v4.0.6) + small adapter,
-       driven only through its postMessage embedding protocol
+       static eXeLearning editor + Ctrl/Cmd+S adapter
+       └─ sandboxed course preview (opaque origin)
 Cloudflare Worker                 static files + /api/github/token (client secret)
 GitHub REST API (CORS)            read the tree/files, write blobs → tree → commit → ref / pull request
 ```
 
-- **Two origins.** The editor renders the project's content (iDevice scripts, the style's
-  JavaScript). It runs on its own origin, so that content can never read the GitHub token,
-  which lives only in the app's `sessionStorage`.
+- **Editor isolation.** Only the app has the GitHub token. The shared `EmbeddingClient`
+  addresses the configured editor origin and accepts replies from that iframe and origin.
+  The editor must report `OPAQUE_PREVIEW` and confirmed saves before the app sends a project.
+  Author and theme scripts run in the sandboxed preview, including its separate window.
+  The project may still load external media.
 - **GitHub App, not OAuth App.** The user picks the repositories the app may write to. The
   token is requested with `repository_id` (limited to the repository being edited), uses
   PKCE, and expires after 8 hours (refreshed through the Worker).
@@ -85,27 +87,34 @@ GitHub REST API (CORS)            read the tree/files, write blobs → tree → 
 - **Reading.** Public repositories are read anonymously: three API calls plus
   `raw.githubusercontent.com`. Once signed in, files come from the authenticated API, which
   also works for private repositories.
-- **Saving** reuses the editor's documented `REQUEST_EXPORT` (`elpx`). It unzips the export
+- **Saving** takes a revision with `REQUEST_SAVE`. The app unzips the export
   with path and size checks and drops the duplicated `pp_screenshot`
   ([exelearning#2531](https://github.com/exelearning/exelearning/pull/2531)). Then it
-  compares with the files at the opened commit and writes only the changed source files.
+  compares with the files at the opened commit and writes only the selected changes.
+  The app confirms that revision with `CONFIRM_SAVE` after a successful write or an empty
+  diff. Later edits stay dirty. Downloads use `REQUEST_EXPORT` and leave the save state alone.
 
 Details, measurements and the alternatives that were evaluated (a github.dev extension,
 online.exelearning.net) are in [RESEARCH.md](RESEARCH.md).
 
 ## Develop
 
-Requires Node 20+ and [wrangler](https://developers.cloudflare.com/workers/wrangler/).
+CI uses Node 24, Git and Bun. Wrangler is installed by `npm ci`.
+Until a release includes the isolated preview and shared client, the default build uses
+the [reviewed editor branch](https://github.com/ateeducacion/exelearning/pull/55) at
+the commit pinned in `scripts/fetch-editor.mjs`. The build verifies the SHA-256 of
+`EmbeddingClient.js` before bundling it into the app. Only install trusted builds.
 
 ```sh
-npm install
-npm run fetch-editor   # official static editor v4.0.6 → editor/ (SHA-256 checked)
-npm run fixture        # disposable clone of exelearning-style-book → test/fixture/ (tests only)
+npm ci
+npm run fetch-editor   # build the pinned editor into editor/
+npm run fixture        # Libro 1.1.6 sample at its published commit → test/fixture/ (tests only)
 npm run dev            # http://localhost:8787 (app) + http://127.0.0.1:8787 (editor)
 ```
 
 `npm run fetch-editor -- <dir|zip>` installs a local static build instead (for example an
-eXeLearning branch built with `bun run build:static`).
+eXeLearning branch built with `bun run build:static`). A ZIP can have `index.html`
+at its root or inside a single top-level folder. Paths inside the build stay intact.
 
 Checks (also run by CI, `.github/workflows/ci.yml`; agent conventions in [AGENTS.md](AGENTS.md)):
 
@@ -113,18 +122,21 @@ Checks (also run by CI, `.github/workflows/ci.yml`; agent conventions in [AGENTS
 npm run lint       # Biome
 npm run typecheck
 npm test           # unit: ELPX packaging, path safety, zip limits, save plan, GitHub commit/PR logic, token endpoint
-npm run test:e2e   # real Worker (wrangler dev) + real editor in Chromium, GitHub faked from test/fixture
+npx playwright install chromium firefox webkit
+npm run test:e2e   # real Worker and editor, simulated GitHub, Chromium by default
+BROWSER=firefox npm run test:e2e
+BROWSER=webkit npm run test:e2e
 ```
 
-The E2E opens `?repo=teacher/libro`, checks the Book style and the images, edits a text
-iDevice, presses Ctrl/Cmd+S, signs in and checks the commit sent to GitHub: one blob
-(`content.xml`), base tree, parent, fast-forward. Screenshots go to `dist/e2e-*.png`
-(`HEADED=1` shows the browser).
+The test opens `?repo=teacher/libro` with service workers blocked. It checks the Book theme
+and author scripts in both preview windows, edits a text iDevice, downloads a project and
+checks the simulated commit and pull request. It also checks that reloading the editor
+disables stale save controls. Screenshots go to `dist/e2e-*.png`. Use `HEADED=1` to watch.
 
 ## Deploy
 
 Every push to `main` deploys to production through Cloudflare Workers Builds (build command
-`npm run build`, which fetches the editor on a fresh checkout; deploy command
+`npm run build`, which needs Git and Bun on a fresh checkout; deploy command
 `npx wrangler deploy`). To deploy by hand:
 
 ```sh
@@ -154,10 +166,10 @@ One-time GitHub App setup:
 | `src/app/github.ts` | GitHub API: target parsing, load project files, commit / pull request |
 | `src/app/auth.ts`, `auth-callback.ts` | GitHub App login popup (PKCE), token storage and refresh, installation check |
 | `src/app/editor.ts` | cross-origin editor iframe, embedding protocol |
-| `src/editor/adapter.ts` | inside the editor: dirty events, mark clean after a save, Ctrl/Cmd+S |
+| `src/editor/adapter.ts` | Forward Ctrl/Cmd+S from the editor to its trusted parent |
 | `src/elpx.ts`, `src/sync.ts` | ELPX packaging and the "what to save" plan (shared, unit-tested) |
 | `worker/index.ts` | Cloudflare Worker: token exchange, config, app headers, editor-host redirect |
-| `scripts/` | editor download, build (generates `editor/embed.html` and `_headers`), app registration page |
+| `scripts/` | editor installation, build (generates `editor/embed.html` and `_headers`), app registration page |
 
 ## Known limitations
 
